@@ -132,6 +132,67 @@ class TestSSEManager:
         assert queue2.empty()
 
     @pytest.mark.asyncio
+    async def test_task_events_are_owner_scoped_and_not_replayed(
+        self, manager: SSEManager,
+    ) -> None:
+        _, owner = await manager.add_task_client(
+            "actor-a", "ep1#p1", message_id="msg-1", agent_id="agent-1",
+        )
+        _, another_actor = await manager.add_task_client(
+            "actor-b", "ep1#p1", message_id="msg-1", agent_id="agent-1",
+        )
+        _, another_partition = await manager.add_task_client(
+            "actor-a", "ep1#p2", message_id="msg-1", agent_id="agent-1",
+        )
+
+        delivered = await manager.send_task_event(
+            "ep1#p1", "actor-a", "task-1", "agent-1", "msg-1",
+            {"type": "task_artifact", "artifact": {"text": "private"}},
+        )
+        await asyncio.sleep(0)
+
+        assert delivered == 1
+        event = owner.get_nowait()
+        assert event["task_id"] == "task-1"
+        assert event["message_id"] == "msg-1"
+        assert event["artifact"]["text"] == "private"
+        assert another_actor.empty()
+        assert another_partition.empty()
+        assert await manager.get_missed_messages("0", "ep1#p1") == []
+
+    @pytest.mark.asyncio
+    async def test_task_events_match_known_task_ids_without_shared_history(
+        self, manager: SSEManager,
+    ) -> None:
+        _, queue = await manager.add_task_client(
+            "actor-a", "ep1#p1", task_id="task-1",
+        )
+        delivered = await manager.send_task_event(
+            "ep1#p1", "actor-a", "task-1", "agent-1", "msg-1",
+            {"type": "task_status", "state": "completed"},
+        )
+        await asyncio.sleep(0)
+
+        assert delivered == 1
+        assert queue.get_nowait()["state"] == "completed"
+        assert await manager.get_missed_messages("0", "ep1#p1") == []
+
+    @pytest.mark.asyncio
+    async def test_task_event_queue_overflow_signals_gap(self) -> None:
+        manager = SSEManager(max_queue_size=1)
+        _, queue = await manager.add_task_client(
+            "actor-a", "ep1#p1", task_id="task-1",
+        )
+        for text in ("one", "two"):
+            await manager.send_task_event(
+                "ep1#p1", "actor-a", "task-1", "agent-1", "msg-1",
+                {"type": "task_artifact", "artifact": {"text": text}},
+            )
+        await asyncio.sleep(0)
+
+        assert queue.get_nowait() == {"type": "stream_gap", "task_id": "task-1"}
+
+    @pytest.mark.asyncio
     async def test_get_stats(self, manager: SSEManager) -> None:
         """get_stats returns correct counts."""
         await manager.add_client("user1", "ep1#p1")

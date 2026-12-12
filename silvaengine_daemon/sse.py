@@ -55,6 +55,7 @@ class SSEManager:
         import threading
 
         self._clients: Dict[int, asyncio.Queue] = {}
+        self._task_clients: dict[int, tuple[tuple[str, ...], asyncio.AbstractEventLoop, asyncio.Queue]] = {}
         self._user_clients: Dict[str, Set[int]] = {}
         self._client_partitions: Dict[int, str] = {}  # client_id → partition_key
         self._lock = threading.Lock()
@@ -140,12 +141,65 @@ class SSEManager:
             )
             return client_id, queue
 
+    async def add_task_client(
+        self, actor_id: str, partition_key: str, *, task_id: str = "",
+        message_id: str = "", agent_id: str = "",
+    ) -> tuple[int, asyncio.Queue]:
+        """Subscribe to one owner's task, including before its ID is returned."""
+        if not actor_id or not partition_key or not (
+            (task_id and not message_id and not agent_id)
+            or (message_id and agent_id and not task_id)
+        ):
+            raise ValueError("A task subscription requires an owner, partition and one selector")
+        selector = (task_id,) if task_id else (agent_id, message_id)
+        scope = (partition_key, actor_id, *selector)
+        queue = asyncio.Queue(maxsize=self._max_queue_size)
+        with self._lock:
+            client_id = next(self._client_id_seq)
+            self._task_clients[client_id] = (scope, asyncio.get_running_loop(), queue)
+        return client_id, queue
+
+    @staticmethod
+    def _put_task_event(queue: asyncio.Queue, event: dict) -> None:
+        if queue.full():
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait({"type": "stream_gap", "task_id": event["task_id"]})
+        else:
+            queue.put_nowait(event)
+
+    async def send_task_event(
+        self, partition_key: str, actor_id: str, task_id: str,
+        agent_id: str, message_id: str, event: dict,
+    ) -> int:
+        """Deliver live deltas only. Private events never enter shared replay."""
+        if not partition_key or not actor_id or not task_id:
+            return 0
+        scopes = {
+            (partition_key, actor_id, task_id),
+            (partition_key, actor_id, agent_id, message_id),
+        }
+        payload = dict(event, task_id=task_id, message_id=message_id)
+        delivered = 0
+        with self._lock:
+            for client_id, (scope, loop, queue) in list(self._task_clients.items()):
+                if scope not in scopes:
+                    continue
+                try:
+                    loop.call_soon_threadsafe(self._put_task_event, queue, payload)
+                    delivered += 1
+                except RuntimeError:
+                    self._task_clients.pop(client_id, None)
+        return delivered
+
     async def remove_client(self, client_id: int, username: str) -> bool:
         """Remove a client and cleanup associated data.
 
         Returns ``True`` if the client was found and removed.
         """
         with self._lock:
+            if self._task_clients.pop(client_id, None) is not None:
+                return True
             removed = self._clients.pop(client_id, None) is not None
             self._client_partitions.pop(client_id, None)
 
@@ -328,7 +382,7 @@ class SSEManager:
             }
 
             return {
-                "total_clients": len(self._clients),
+                "total_clients": len(self._clients) + len(self._task_clients),
                 "total_users": len(self._user_clients),
                 "user_distribution": user_distribution,
                 "partition_distribution": dict(
@@ -342,6 +396,7 @@ class SSEManager:
         """Cleanup all clients and resources."""
         with self._lock:
             self._clients.clear()
+            self._task_clients.clear()
             self._user_clients.clear()
             self._client_partitions.clear()
             self._message_history.clear()
