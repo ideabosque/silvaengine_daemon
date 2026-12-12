@@ -32,3 +32,15 @@ The related project split is:
 
 - [SilvaEngine Daemon Development Plan](docs/SILVAENGINE_DAEMON_DEVELOPMENT_PLAN.md)
 - [YAML Configuration and Plugin Routing](docs/YAML_CONFIGURATION_AND_ROUTING.md)
+
+## Managed async execution
+
+`silvaengine_daemon.async_runtime.AsyncRuntime` owns an event loop independently
+of temporary request loops. `call()` and `submit()` bridge request handlers to
+that loop, and `close()` cancels outstanding coroutines with bounded cleanup.
+`run_blocking()` runs blocking functions in bounded daemon workers and propagates
+context variables without preventing interpreter shutdown.
+
+The runtime is process-owned infrastructure, not a durable queue. Protocol
+plugins must persist work intent before acknowledgment, enforce ownership and
+deadlines, and define recovery after process loss.
